@@ -18,7 +18,7 @@ const (
 	SUITE    = "Owl Network Suite"
 	TAGLINE  = "ICMP / ICMPv6 Covert-Channel Detector"
 	SUBLINE  = "Echo tunnels · payload entropy · beacon timing · size anomalies · MITRE"
-	VERSION  = "2.0"
+	VERSION  = "1.0"
 	CATEGORY = "ONet"
 	AUTHOR   = "khaled.s.haddad"
 	WEBSITE  = "owlsec.org"
