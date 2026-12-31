@@ -24,16 +24,17 @@ var owlHelpFlow = []string{
 	"Pick [3] Run synthetic demo first to see a full scored walkthrough.",
 	"Then [2] Analyse PCAP on your own capture, or [1] Analyse ICMP log for text logs.",
 	"Use [4] Explain scoring to understand how each flow score is built.",
-	"Use [5] Export report to write txt/md/json/csv/sarif for the last analysis.",
+	"Use [5] to export the last analysis, [6] to compare two JSON reports.",
 	"Type the number and press Enter. [00] exits, [H] opens this help.",
 }
 
 var owlHelpMenu = []owlHelpItem{
 	{"1", "Analyse ICMP log — text log: SRC DST TYPE CODE ID SEQ SIZE [HEXPAYLOAD]."},
+	{"6", "Compare two reports — new and resolved findings of two JSON reports."},
 	{"2", "Analyse PCAP — read ICMP/ICMPv6 from a pcap/pcapng capture."},
 	{"3", "Run synthetic demo — built-in normal ping + covert channel sample."},
 	{"4", "Explain scoring — the weighted factors behind each flow score."},
-	{"5", "Export report — write the last findings as txt/md/json/csv/sarif."},
+	{"5", "Export the last analysis — txt/md/json/csv/sarif/html."},
 	{"H", "This help & usage screen (two pages)."},
 	{"00", "Exit."},
 }

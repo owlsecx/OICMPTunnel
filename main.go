@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 )
 
 const (
@@ -18,22 +19,24 @@ const (
 	SUITE    = "Owl Network Suite"
 	TAGLINE  = "ICMP / ICMPv6 Covert-Channel Detector"
 	SUBLINE  = "Echo tunnels · payload entropy · beacon timing · size anomalies · MITRE"
-	VERSION  = "1.0"
+	VERSION  = "2.0.0"
 	CATEGORY = "ONet"
 	AUTHOR   = "khaled.s.haddad"
 	WEBSITE  = "owlsec.org"
 )
 
 var (
-	fLog     = flag.String("log", "", "ICMP log file")
-	fPcap    = flag.String("pcap", "", "PCAP with ICMP")
-	fThresh  = flag.Float64("threshold", 20, "min score to report")
-	fFormat  = flag.String("format", "txt", "report format")
-	fOutput  = flag.String("output", "", "write to FILE")
-	fNoColor = flag.Bool("no-color", false, "disable colour")
-	fDemo    = flag.Bool("demo", false, "run demonstration")
-	fSelf    = flag.Bool("selftest", false, "run built-in self-tests and exit")
-	fVersion = flag.Bool("version", false, "print version")
+	fLog      = flag.String("log", "", "ICMP log file")
+	fPcap     = flag.String("pcap", "", "PCAP with ICMP")
+	fThresh   = flag.Float64("threshold", 20, "min score to report")
+	fFormat   = flag.String("format", "", "report format")
+	fOutput   = flag.String("output", "", "write to FILE")
+	fBaseline = flag.String("baseline", "", "compare with an earlier JSON report")
+	fCompare  = flag.String("compare", "", "OLD.json,NEW.json: compare two reports")
+	fNoColor  = flag.Bool("no-color", false, "disable colour")
+	fDemo     = flag.Bool("demo", false, "run demonstration")
+	fSelf     = flag.Bool("selftest", false, "run built-in self-tests and exit")
+	fVersion  = flag.Bool("version", false, "print version")
 )
 
 func usage() {
@@ -42,15 +45,17 @@ func usage() {
 	fmt.Println()
 	fmt.Println("  " + col("DESCRIPTION", CY+B))
 	fmt.Println("    Detect ICMP / ICMPv6 covert channels and tunnels from PCAP or logs. Scores")
-	fmt.Println("    flows by payload entropy, size, uniqueness, echo asymmetry, beacon timing")
-	fmt.Println("    and non-echo types. Fully offline; nothing is sent on the wire.")
+	fmt.Println("    flows by payload entropy, size, uniqueness, missing replies and non-echo")
+	fmt.Println("    types; ordinary pings and router messages score 0. Fully offline; nothing is sent on the wire.")
 	fmt.Println()
 	fmt.Println("  " + col("FLAGS", CY+B))
 	helpRow("--pcap FILE", "analyze ICMP from a pcap/pcapng capture")
-	helpRow("--log FILE", "analyze ICMP from a text log (src dst type payload)")
+	helpRow("--log FILE", "text log: SRC DST TYPE CODE ID SEQ [SIZE [HEX]]")
 	helpRow("--threshold N", "minimum flow score to report (default 20)")
-	helpRow("--format FMT", "report format: txt|md|json|csv|sarif")
+	helpRow("--format FMT", "txt|md|json|csv|sarif|html (default: ending of --output)")
 	helpRow("--output FILE", "write report to FILE instead of stdout")
+	helpRow("--baseline FILE", "show what changed since an earlier JSON report")
+	helpRow("--compare A,B", "compare two JSON reports")
 	helpRow("--demo", "run a self-contained synthetic demonstration")
 	helpRow("--selftest", "run built-in self-tests and exit")
 	helpRow("--no-color", "disable ANSI colors")
@@ -63,6 +68,9 @@ func usage() {
 	fmt.Println("    oicmptunnel --pcap cap.pcap                 # scan a capture")
 	fmt.Println("    oicmptunnel --pcap cap.pcap --format sarif --output icmp.sarif")
 	fmt.Println("    oicmptunnel --log icmp.log --threshold 30   # stricter reporting")
+	fmt.Println()
+	fmt.Println("  " + col("EXIT CODES", CY+B))
+	fmt.Println("    0 done, 1 unreadable input, 2 wrong usage, 3 critical or high finding")
 	fmt.Println()
 	fmt.Println("  " + col("ATT&CK", CY+B) + "  T1095 Non-Application Layer Protocol · T1572 Protocol Tunneling")
 	line(64)
@@ -87,6 +95,15 @@ func main() {
 	if *fNoColor {
 		noColor = true
 	}
+	if f, err := chooseFormat(*fFormat, *fOutput); err != nil {
+		errMsg(err.Error())
+		os.Exit(2)
+	} else {
+		*fFormat = f
+	}
+	if *fCompare != "" {
+		os.Exit(compareFiles(*fCompare, *fFormat, *fOutput))
+	}
 	if *fVersion {
 		fmt.Printf("%s %s (%s)\n", APPNAME, VERSION, CATEGORY)
 		return
@@ -106,41 +123,55 @@ func main() {
 }
 
 func emitReport(fs []Finding, target string) {
-	if err := writeOutput(*fOutput, renderReport(*fFormat, buildReport(target, fs))); err != nil {
+	r := buildReport(target, fs)
+	if *fBaseline != "" {
+		os.Exit(compareWith(*fBaseline, r, *fFormat, *fOutput))
+	}
+	if err := writeOutput(*fOutput, renderReport(*fFormat, r)); err != nil {
 		errMsg(err.Error())
 		os.Exit(1)
 	}
+	if r.Summary.Critical+r.Summary.High > 0 {
+		os.Exit(3) // lets scripts act on the result
+	}
 }
 
-func runCLI() {
+// loadICMP reads a capture (pcap, pcapng) or a text log.
+func loadICMP(path string) ([]ICMPPacket, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
 	var pkts []ICMPPacket
-	target := "icmp"
-	if *fLog != "" {
-		lines, err := readLinesFromFile(*fLog)
-		if err != nil {
-			errMsg(err.Error())
-			os.Exit(1)
-		}
-		for _, ln := range lines {
+	if caps, err := readCapture(b); err == nil {
+		pkts = extractICMP(caps)
+	} else {
+		for _, ln := range strings.Split(string(b), "\n") {
 			if p, ok := parseICMPLogLine(ln); ok {
 				pkts = append(pkts, p)
 			}
 		}
-		target = *fLog
 	}
-	if *fPcap != "" {
-		b, err := os.ReadFile(*fPcap)
+	if len(pkts) == 0 {
+		return nil, fmt.Errorf("%s: no ICMP packet in it (expected pcap, pcapng or a log with SRC DST TYPE CODE ID SEQ [SIZE [HEX]])", path)
+	}
+	return pkts, nil
+}
+
+func runCLI() {
+	var pkts []ICMPPacket
+	var target []string
+	for _, in := range []string{*fLog, *fPcap} {
+		if in == "" {
+			continue
+		}
+		list, err := loadICMP(in)
 		if err != nil {
 			errMsg(err.Error())
 			os.Exit(1)
 		}
-		pf, err := parsePcap(b)
-		if err != nil {
-			errMsg(err.Error())
-			os.Exit(1)
-		}
-		pkts = append(pkts, extractICMPFromPcap(pf)...)
-		target = *fPcap
+		pkts = append(pkts, list...)
+		target = append(target, in)
 	}
 	flows := profileICMP(pkts)
 	var filtered []ICMPFlow
@@ -149,10 +180,18 @@ func runCLI() {
 			filtered = append(filtered, f)
 		}
 	}
-	emitReport(icmpFindings(filtered), target)
+	emitReport(icmpFindings(filtered), strings.Join(target, " + "))
 }
 
 func runDemo() {
+	if *fOutput != "" {
+		if err := writeOutput(*fOutput, renderReport(*fFormat, buildReport("synthetic demo", icmpFindings(profileICMP(demoICMP()))))); err != nil {
+			errMsg(err.Error())
+			os.Exit(1)
+		}
+		okMsg("wrote " + *fOutput)
+		return
+	}
 	banner()
 	okMsg("OICMPTunnel demonstration")
 	pkts := demoICMP()
@@ -165,9 +204,14 @@ func runDemo() {
 	}
 	table([]string{"FLOW", "N", "AVG-SZ", "AVG-H", "SCORE", "GRADE"}, rows)
 	fs := icmpFindings(flows)
+	lastFS, lastTarget = fs, "synthetic demo"
 	printFindingsTable(fs)
 	printSummary(summarize(fs))
 	okMsg("demo complete")
 }
 
-var lastFS []Finding
+// the last analysis of the menu, for the export
+var (
+	lastFS     []Finding
+	lastTarget string
+)

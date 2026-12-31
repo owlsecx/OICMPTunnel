@@ -4,16 +4,16 @@
 pcap & logs · entropy · echo asymmetry · beacon timing · offline</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000" alt="Platform Linux"/>
-  <img src="https://img.shields.io/badge/Category-ONet-0a0a0a?style=flat-square&labelColor=b30000" alt="Category ONet"/>
-  <img src="https://img.shields.io/badge/License-GPL--3.0--only-0a0a0a?style=flat-square&labelColor=b30000" alt="License GPL-3.0-only"/>
-  <img src="https://img.shields.io/badge/Go-1.22%2B-0a0a0a?style=flat-square&labelColor=b30000" alt="Go 1.22+"/>
-  <img src="https://img.shields.io/badge/OwlSec-Toolkit-0a0a0a?style=flat-square&labelColor=b30000" alt="OwlSec Toolkit"/>
-  <img src="https://img.shields.io/badge/Version-1.0-0a0a0a?style=flat-square&labelColor=b30000" alt="Version 1.0"/>
+  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Category-ONet-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/License-GPL--3.0--only-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Go-1.22%2B-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/OwlSec-Toolkit-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Version-2.0.0-0a0a0a?style=flat-square&labelColor=b30000"/>
 </p>
 
 <p align="center">
-  <a href="https://github.com/owlsecx/OICMPTunnel/releases/tag/v1.0"><b>⬇️ Download v1.0</b></a> ·
+  <a href="https://github.com/owlsecx/OICMPTunnel/releases/tag/v2.0.0"><b>⬇️ Download v2.0.0</b></a> ·
   <a href="https://owlsec.org"><b>owlsec.org</b></a>
 </p>
 
@@ -45,9 +45,12 @@ ICMP tunnels hide in traffic every IDS ignores. I needed an offline detector tha
 - **ICMP / ICMPv6 covert-channel detection** on pcap or text logs
 - Scores **entropy**, **echo asymmetry** and **beacon timing**
 - Graded findings with MITRE ATT&CK tags
-- Exports txt / md / json / csv / SARIF
+- Exports txt / md / json / csv / SARIF / HTML
 - Synthetic demo and self-test — sends no packets
 - Standard library only — one static binary, fully offline
+- Ordinary pings (Linux, BSD, Windows) and router messages are recognised and score 0
+- pcap and pcapng, VLAN, IPv4 and IPv6
+- HTML report and comparison with an earlier report
 
 ---
 
@@ -61,7 +64,7 @@ ICMP tunnels hide in traffic every IDS ignores. I needed an offline detector tha
 ## 📥 Install / Download
 
 **Prebuilt Linux x86-64 binary** — download `OICMPTunnel` from the
-[v1.0 release](https://github.com/owlsecx/OICMPTunnel/releases/tag/v1.0):
+[v2.0.0 release](https://github.com/owlsecx/OICMPTunnel/releases/tag/v2.0.0):
 
 ```bash
 chmod +x OICMPTunnel
@@ -87,7 +90,7 @@ go install github.com/owlsecx/OICMPTunnel@latest
 # scan a capture
 OICMPTunnel --pcap capture.pcap
 
-# scan a text log (src dst type payload per line)
+# scan a text log (SRC DST TYPE CODE ID SEQ [SIZE [HEX]] per line)
 OICMPTunnel --log icmp.log --format md
 
 # SARIF out
@@ -95,9 +98,16 @@ OICMPTunnel --pcap capture.pcap --format sarif --output icmp.sarif
 
 # synthetic walkthrough, nothing sent
 OICMPTunnel --demo
+
+# what is new since yesterday
+OICMPTunnel --pcap today.pcapng --baseline yesterday.json
 ```
 
 Run `OICMPTunnel` with no flags for the interactive menu. `--help` lists every flag.
+Exit codes: `0` done, `1` unreadable input, `2` wrong usage, `3` critical or high finding.
+
+---
+
 ---
 
 ## 🗂️ Project layout
@@ -115,6 +125,9 @@ mitre.go     ATT&CK reference and tagging
 tui.go       interactive menu
 help.go      in-app help pages
 selftest.go  built-in self-tests
+capture.go   pcap and pcapng files, link layers, IPv4 and IPv6
+compare.go   HTML report and the comparison of two reports
+html.go      the page frame of the HTML report
 ```
 
 ---

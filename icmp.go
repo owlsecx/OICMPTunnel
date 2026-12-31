@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +25,7 @@ type ICMPPacket struct {
 	ID      int
 	Seq     int
 	Payload []byte
+	Size    int // of the payload; a log may hold only this
 }
 
 type ICMPFlow struct {
@@ -36,6 +39,11 @@ type ICMPFlow struct {
 	AvgEntropy float64
 	MaxEntropy float64
 	UniquePay  int
+	Plain      int  // packets with the usual filling of a ping, or a quoted packet
+	Answered   bool // the other side sends echo replies
+	oddEntropy float64
+	oddSize    int
+	times      []time.Time
 	Score      float64
 	Grade      string
 }
@@ -43,64 +51,111 @@ type ICMPFlow struct {
 func parseICMPLogLine(line string) (ICMPPacket, bool) {
 	// SRC DST TYPE CODE ID SEQ SIZE [HEXPAYLOAD]
 	f := strings.Fields(line)
-	if len(f) < 6 {
+	if len(f) < 6 || strings.HasPrefix(f[0], "#") {
 		return ICMPPacket{}, false
 	}
-	p := ICMPPacket{Time: time.Now(), Src: f[0], Dst: f[1], Type: atoiSafe(f[2]), Code: atoiSafe(f[3]), ID: atoiSafe(f[4]), Seq: atoiSafe(f[5])}
-	if len(f) >= 7 {
-		sz := atoiSafe(f[6])
-		p.Payload = make([]byte, sz)
-		for i := range p.Payload {
-			p.Payload[i] = byte(i)
+	for _, x := range f[2:6] { // a line of something else is no packet
+		if _, err := strconv.Atoi(x); err != nil {
+			return ICMPPacket{}, false
 		}
+	}
+	p := ICMPPacket{Src: f[0], Dst: f[1], Type: atoiSafe(f[2]), Code: atoiSafe(f[3]), ID: atoiSafe(f[4]), Seq: atoiSafe(f[5])}
+	if len(f) >= 7 {
+		p.Size = atoiSafe(f[6])
 	}
 	if len(f) >= 8 {
 		if b, err := hexToBytes(f[7]); err == nil {
-			p.Payload = b
+			p.Payload, p.Size = b, len(b)
 		}
 	}
 	return p, true
 }
 
-func extractICMPFromPcap(pf *PcapFile) []ICMPPacket {
+// extractICMP picks the ICMP and ICMPv6 packets of a capture. ICMPv6 types are
+// shown with the numbers of ICMP where both have the same message; neighbour
+// discovery (133-137) is no traffic between hosts and left out.
+func extractICMP(pkts []capPkt) []ICMPPacket {
 	var out []ICMPPacket
-	for _, pkt := range pf.Packets {
-		payload := pkt.Data
-		if pf.LinkType == 1 {
-			eth, err := parseEthernet(payload)
-			if err != nil {
-				continue
-			}
-			payload = eth.Payload
-		}
-		ip4, err := parseIPv4(payload)
-		if err != nil || ip4.Protocol != 1 {
+	for _, p := range pkts {
+		src, dst, proto, body, ok := ipPayload(p.link, p.data)
+		if !ok || (proto != 1 && proto != 58) {
 			continue
 		}
-		ic, err := parseICMP(ip4.Payload)
+		ic, err := parseICMP(body)
 		if err != nil {
 			continue
 		}
-		out = append(out, ICMPPacket{
-			Time: time.Unix(int64(pkt.TsSec), int64(pkt.TsUsec)*1000),
-			Src:  ip4.Src.String(), Dst: ip4.Dst.String(),
-			Type: ic.Type, Code: ic.Code, ID: ic.ID, Seq: ic.Seq, Payload: ic.Payload,
-		})
+		t := ic.Type
+		if proto == 58 {
+			if t >= 130 && t <= 143 {
+				continue
+			}
+			if v4, has := map[int]int{128: 8, 129: 0, 1: 3, 2: 3, 3: 11, 4: 12}[t]; has {
+				t = v4
+			}
+		}
+		out = append(out, ICMPPacket{Time: p.ts, Src: src, Dst: dst, Type: t, Code: ic.Code, ID: ic.ID, Seq: ic.Seq,
+			Payload: ic.Payload, Size: len(ic.Payload)})
 	}
 	return out
 }
 
+// plainPayload tells what ping programs and routers send anyway: an optional
+// time stamp followed by a counting, constant or alphabetic filling, or, in an
+// error message, the quoted head of the packet it is about.
+func plainPayload(p ICMPPacket) bool {
+	b := p.Payload
+	switch p.Type {
+	case 3, 4, 5, 11, 12:
+		return len(b) >= 20 && (b[0]>>4 == 4 || b[0]>>4 == 6) && len(b) <= 1300
+	}
+	if len(b) == 0 {
+		return true
+	}
+	for _, skip := range []int{0, 8, 16, 24} { // time stamps of the known ping programs
+		if len(b)-skip < 8 {
+			break
+		}
+		counting, constant := true, true
+		for i := skip + 1; i < len(b); i++ {
+			counting = counting && b[i] == b[i-1]+1
+			constant = constant && b[i] == b[i-1]
+		}
+		if counting || constant {
+			return true
+		}
+	}
+	const abc = "abcdefghijklmnopqrstuvwabcdefghijklmnopqrstuvw" // Windows
+	windows := true
+	for i := range b {
+		windows = windows && b[i] == abc[i%23]
+	}
+	if windows {
+		return true
+	}
+	// a short ping that holds nothing but the time it was sent
+	if (len(b) == 8 || len(b) == 16) && !p.Time.IsZero() {
+		sec := int64(binary.LittleEndian.Uint64(b[:8]))
+		return sec > p.Time.Unix()-86400 && sec < p.Time.Unix()+86400
+	}
+	return false
+}
+
 func profileICMP(pkts []ICMPPacket) []ICMPFlow {
 	by := map[string][]ICMPPacket{}
+	replies := map[string]bool{}
 	for _, p := range pkts {
 		k := p.Src + "->" + p.Dst
 		by[k] = append(by[k], p)
+		if p.Type == 0 {
+			replies[p.Dst+"->"+p.Src] = true // belongs to the requests of the other direction
+		}
 	}
 	var out []ICMPFlow
 	for k, list := range by {
-		f := ICMPFlow{SrcDst: k, Count: len(list)}
+		f := ICMPFlow{SrcDst: k, Count: len(list), Answered: replies[k]}
 		payloads := map[string]bool{}
-		var sizes, ents []float64
+		var sizes, ents, odd []float64
 		for _, p := range list {
 			switch p.Type {
 			case 8:
@@ -110,7 +165,7 @@ func profileICMP(pkts []ICMPPacket) []ICMPFlow {
 			default:
 				f.Other++
 			}
-			sz := len(p.Payload)
+			sz := p.Size
 			sizes = append(sizes, float64(sz))
 			if sz > f.MaxSize {
 				f.MaxSize = sz
@@ -120,8 +175,22 @@ func profileICMP(pkts []ICMPPacket) []ICMPFlow {
 			if e > f.MaxEntropy {
 				f.MaxEntropy = e
 			}
+			if len(p.Payload) == 0 && sz > 0 { // only the size is known
+				f.oddSize = max(f.oddSize, sz)
+				continue
+			}
+			if plainPayload(p) {
+				f.Plain++
+				continue
+			}
+			odd = append(odd, e)
+			if !p.Time.IsZero() {
+				f.times = append(f.times, p.Time)
+			}
+			f.oddSize = max(f.oddSize, sz)
 			payloads[sha1Hex(p.Payload)] = true
 		}
+		f.oddEntropy = mean(odd)
 		f.AvgSize = mean(sizes)
 		f.AvgEntropy = mean(ents)
 		f.UniquePay = len(payloads)
@@ -135,15 +204,18 @@ func profileICMP(pkts []ICMPPacket) []ICMPFlow {
 
 func scoreICMPTunnel(f ICMPFlow) float64 {
 	s := 0.0
-	s += clampF(f.AvgEntropy*8, 0, 35)
-	if f.MaxSize > 64 {
-		s += clampF(float64(f.MaxSize)/8, 0, 20)
+	if f.Plain == f.Count {
+		return 0 // nothing but ordinary pings or error messages
+	}
+	s += clampF(f.oddEntropy*8, 0, 35)
+	if f.oddSize > 64 {
+		s += clampF(float64(f.oddSize)/8, 0, 20)
 	}
 	if f.Count > 0 {
 		uniq := float64(f.UniquePay) / float64(f.Count)
 		s += clampF(uniq*25, 0, 20)
 	}
-	if f.EchoReq > 0 && f.EchoReply == 0 {
+	if f.EchoReq > 0 && f.EchoReply == 0 && !f.Answered {
 		s += 10
 	}
 	if f.Other > f.EchoReq {
@@ -169,12 +241,18 @@ func icmpFindings(flows []ICMPFlow) []Finding {
 		default:
 			sev = SevLow
 		}
-		fs = append(fs, Finding{ID: "IC-FLOW", Title: fmt.Sprintf("ICMP tunnel score %.0f (%s)", f.Score, f.Grade),
+		fs = append(fs, Finding{ID: "IC-FLOW", Title: "Possible ICMP tunnel",
 			Severity: sev, Score: f.Score, Category: "icmp-tunnel", Subject: f.SrcDst,
-			Description: fmt.Sprintf("n=%d echo=%d/%d avgSize=%.0f avgH=%.2f uniqPay=%d",
-				f.Count, f.EchoReq, f.EchoReply, f.AvgSize, f.AvgEntropy, f.UniquePay),
+			Description: fmt.Sprintf("score=%.0f (%s) n=%d echo=%d/%d avgSize=%.0f avgH=%.2f uniqPay=%d plain=%d",
+				f.Score, f.Grade, f.Count, f.EchoReq, f.EchoReply, f.AvgSize, f.AvgEntropy, f.UniquePay, f.Plain),
 			Evidence: fmt.Sprintf("maxSize=%d maxH=%.2f", f.MaxSize, f.MaxEntropy),
 			ATTCK:    []string{"T1095", "T1572"}, Remediation: "Inspect host; block unusual ICMP payloads at the firewall."})
+		if f.Score >= 30 {
+			if cv, m, ok := steady(f.times); ok {
+				fs = append(fs, Finding{ID: "IC-BEACON", Title: "Regular timing", Severity: SevLow, Score: sevWeight(SevLow),
+					Category: "icmp-tunnel", Subject: f.SrcDst, Description: fmt.Sprintf("a packet every %.2f s (variation %.2f)", m, cv), ATTCK: []string{"T1095"}})
+			}
+		}
 	}
 	if len(fs) == 0 {
 		fs = append(fs, Finding{ID: "IC-OK", Title: "No ICMP tunneling indicators", Severity: SevInfo,
@@ -189,8 +267,8 @@ func demoICMP() []ICMPPacket {
 	// normal ping
 	for i := 0; i < 5; i++ {
 		pay := repeatByte(0x00, 56)
-		out = append(out, ICMPPacket{Time: base.Add(time.Duration(i) * time.Second), Src: "10.0.0.5", Dst: "8.8.8.8", Type: 8, ID: 1, Seq: i, Payload: pay})
-		out = append(out, ICMPPacket{Time: base.Add(time.Duration(i)*time.Second + 50*time.Millisecond), Src: "8.8.8.8", Dst: "10.0.0.5", Type: 0, ID: 1, Seq: i, Payload: pay})
+		out = append(out, ICMPPacket{Time: base.Add(time.Duration(i) * time.Second), Src: "10.0.0.5", Dst: "8.8.8.8", Type: 8, ID: 1, Seq: i, Payload: pay, Size: len(pay)})
+		out = append(out, ICMPPacket{Time: base.Add(time.Duration(i)*time.Second + 50*time.Millisecond), Src: "8.8.8.8", Dst: "10.0.0.5", Type: 0, ID: 1, Seq: i, Payload: pay, Size: len(pay)})
 	}
 	// covert channel: high-entropy large payloads
 	for i := 0; i < 30; i++ {
@@ -198,7 +276,7 @@ func demoICMP() []ICMPPacket {
 		for j := range pay {
 			pay[j] = byte(rand.Intn(256))
 		}
-		out = append(out, ICMPPacket{Time: base.Add(time.Duration(i) * 200 * time.Millisecond), Src: "10.0.0.66", Dst: "203.0.113.9", Type: 8, ID: 99, Seq: i, Payload: pay})
+		out = append(out, ICMPPacket{Time: base.Add(time.Duration(i) * 200 * time.Millisecond), Src: "10.0.0.66", Dst: "203.0.113.9", Type: 8, ID: 99, Seq: i, Payload: pay, Size: len(pay)})
 	}
 	return out
 }
@@ -258,34 +336,22 @@ func payloadChiSquare(pkts []ICMPPacket) float64 {
 	return chiSquareUniform(all)
 }
 
-func timingBeaconICMP(pkts []ICMPPacket) []Finding {
-	by := map[string][]time.Time{}
-	for _, p := range pkts {
-		by[p.Src] = append(by[p.Src], p.Time)
+// steady tells whether packets come at even intervals; an ordinary ping does
+// too, so it only counts for flows that are suspicious already.
+func steady(ts []time.Time) (cv, average float64, ok bool) {
+	if len(ts) < 10 {
+		return 0, 0, false
 	}
-	var fs []Finding
-	for src, ts := range by {
-		if len(ts) < 10 {
-			continue
-		}
-		sort.Slice(ts, func(i, j int) bool { return ts[i].Before(ts[j]) })
-		var d []float64
-		for i := 1; i < len(ts); i++ {
-			d = append(d, ts[i].Sub(ts[i-1]).Seconds())
-		}
-		m := mean(d)
-		sd := stddev(d)
-		cv := 0.0
-		if m > 0 {
-			cv = sd / m
-		}
-		if cv < 0.2 {
-			fs = append(fs, Finding{ID: "IC-BEACON", Title: "ICMP beaconing", Severity: SevHigh,
-				Score: sevWeight(SevHigh), Category: "icmp-tunnel", Subject: src,
-				Description: fmt.Sprintf("CV=%.2f mean=%.2fs", cv, m), ATTCK: []string{"T1095"}})
-		}
+	ts = append([]time.Time(nil), ts...)
+	sort.Slice(ts, func(i, j int) bool { return ts[i].Before(ts[j]) })
+	var d []float64
+	for i := 1; i < len(ts); i++ {
+		d = append(d, ts[i].Sub(ts[i-1]).Seconds())
 	}
-	return fs
+	if average = mean(d); average > 0 {
+		cv = stddev(d) / average
+	}
+	return cv, average, average > 0 && cv < 0.2
 }
 
 func renderICMPSummary(flows []ICMPFlow) string {
@@ -295,10 +361,6 @@ func renderICMPSummary(flows []ICMPFlow) string {
 		fmt.Fprintf(&b, "  %s score=%.0f grade=%s\n", f.SrcDst, f.Score, f.Grade)
 	}
 	return b.String()
-}
-
-func icmpExtra2844(pkts []ICMPPacket) int {
-	return len(pkts) + 31
 }
 
 func classifyPayload(p []byte) string {

@@ -2,14 +2,13 @@ package main
 
 import (
 	"fmt"
-	"os"
 )
 
 func interactive() {
 	for {
 		choice := menu("OICMPTunnel — ICMP Tunnel Detector", []string{
 			"Analyse ICMP log", "Analyse PCAP", "Run synthetic demo",
-			"Explain scoring", "Export report",
+			"Explain scoring", "Export the last analysis", "Compare two reports",
 		})
 		switch choice {
 		case "0", "00":
@@ -18,28 +17,19 @@ func interactive() {
 			return
 		case "H", "h":
 			tuiHelp()
-		case "1":
+		case "1", "2":
 			clear()
 			banner()
-			p := prompt("log file")
-			lines, _ := readLinesFromFile(p)
-			var pkts []ICMPPacket
-			for _, ln := range lines {
-				if x, ok := parseICMPLogLine(ln); ok {
-					pkts = append(pkts, x)
-				}
+			p := prompt("log or capture file")
+			pkts, err := loadICMP(p)
+			if err != nil {
+				errMsg(err.Error())
+				pause()
+				continue
 			}
-			lastFS = icmpFindings(profileICMP(pkts))
+			lastFS, lastTarget = icmpFindings(profileICMP(pkts)), p
 			printFindingsTable(lastFS)
-			pause()
-		case "2":
-			clear()
-			banner()
-			p := prompt("pcap")
-			b, _ := os.ReadFile(p)
-			pf, _ := parsePcap(b)
-			lastFS = icmpFindings(profileICMP(extractICMPFromPcap(pf)))
-			printFindingsTable(lastFS)
+			printSummary(summarize(lastFS))
 			pause()
 		case "3":
 			clear()
@@ -49,6 +39,7 @@ func interactive() {
 		case "4":
 			clear()
 			banner()
+			fmt.Println("  0 for ordinary pings (time stamp and filling) and quoted packets")
 			fmt.Println("  + payload entropy up to 35")
 			fmt.Println("  + large payload size up to 20")
 			fmt.Println("  + unique payload ratio up to 20")
@@ -58,14 +49,23 @@ func interactive() {
 			clear()
 			banner()
 			if len(lastFS) == 0 {
-				lastFS = icmpFindings(profileICMP(demoICMP()))
+				errMsg("nothing analysed yet: use [1], [2] or [3] first")
+				pause()
+				continue
 			}
-			f := prompt("format")
-			if f == "" {
-				f = "txt"
+			f, err := chooseFormat(prompt("format txt/md/json/csv/sarif/html"), "")
+			if err == nil {
+				out := prompt("output file (blank = print)")
+				if err = writeOutput(out, renderReport(f, buildReport(lastTarget, lastFS))); err == nil && out != "" {
+					okMsg("wrote " + out)
+				}
 			}
-			writeOutput(prompt("output"), renderReport(f, buildReport("icmp", lastFS)))
+			if err != nil {
+				errMsg(err.Error())
+			}
 			pause()
+		case "6":
+			uiCompare()
 		default:
 			errMsg("invalid")
 			pause()
